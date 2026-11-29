@@ -5,3 +5,5 @@ imageio-ffmpeg
 syncedlyrics
 pillow
 pyinstaller
+pystray
+pypresence

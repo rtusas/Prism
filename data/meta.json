@@ -1,6 +1,33 @@
 {
   "СМЕТАНА BAND - ВОХА И ЛЁХА": {
     "title": "ВОХА И ЛЁХА",
-    "artist": "СМЕТАНА BAND"
+    "artist": "СМЕТАНА BAND",
+    "duration": 249.38
+  },
+  "Smokey Eyes": {
+    "title": "Smokey Eyes",
+    "artist": "9mice",
+    "duration": 165.12
+  },
+  "ELLA & ХОЛОД – SUPERFRESH": {
+    "title": "ELLA & ХОЛОД – SUPERFRESH",
+    "artist": "ELLA",
+    "duration": 195.16
+  },
+  "Clarion - ＂Hello Juliet＂ (Official Music Video)": {
+    "duration": 211.26
+  },
+  "Marshmello x Lil Peep - Spotlight (Official Music Video)": {
+    "duration": 178.98
+  },
+  "я выберу тебя": {
+    "title": "я выберу тебя",
+    "artist": "mapt0v",
+    "duration": 73.05
+  },
+  "INTERWORLD - METAMORPHOSIS": {
+    "title": "METAMORPHOSIS",
+    "artist": "INTERWORLD",
+    "duration": 142.84
   }
 }
