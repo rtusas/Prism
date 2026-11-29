@@ -1,0 +1,12 @@
+{
+  "bg_mode": "rgb",
+  "neon_enabled": true,
+  "neon_speed": 0.12,
+  "default_offset": 1.5,
+  "font_scale": "Мелкий",
+  "auto_next": true,
+  "repeat_mode": false,
+  "shuffle_mode": false,
+  "volume": 0.8,
+  "manual_visual_path": ""
+}

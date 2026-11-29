@@ -1,0 +1,7 @@
+customtkinter
+pygame
+yt-dlp[default]
+imageio-ffmpeg
+syncedlyrics
+pillow
+pyinstaller
