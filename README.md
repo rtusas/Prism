@@ -76,7 +76,6 @@ Markdown
    ```bash
    pip install -r requirements.txt
 Запустите плеер:
-Bash
 python main.py
 
 ⌨️ Горячие клавиши
