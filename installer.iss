@@ -1,14 +1,14 @@
 [Setup]
 AppId={{8F3A1D42-9C7B-4E12-A540-9B2D3E7C1A11}
 AppName=Prism Player
-AppVersion=1.1
+AppVersion=1.3
 AppPublisher=Rypeh
 DefaultDirName={autopf}\Prism Player
 DefaultGroupName=Prism Player
 DisableProgramGroupPage=no
 AllowNoIcons=yes
 OutputDir=Output
-OutputBaseFilename=PrismPlayer_Setup_v1.1
+OutputBaseFilename=PrismPlayer_Setup_v1.3
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\PrismPlayer.exe
 Compression=lzma2
