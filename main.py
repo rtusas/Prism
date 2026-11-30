@@ -5,9 +5,11 @@ import json
 import time
 import math
 import array
+import queue
 import random
 import shutil
 import ctypes
+import traceback
 from ctypes import wintypes
 import colorsys
 import subprocess
@@ -20,7 +22,7 @@ import imageio_ffmpeg
 import syncedlyrics
 import customtkinter as ctk
 from tkinter import filedialog
-from PIL import Image, ImageDraw, ImageTk, ImageSequence, ImageFilter, ImageEnhance
+from PIL import Image, ImageDraw, ImageTk, ImageSequence, ImageFilter, ImageEnhance, ImageChops
 
 try:
     import winreg
@@ -37,8 +39,19 @@ try:
 except ImportError:
     Presence = None
 
+# ==============================================================================
+# КОНФИГУРАЦИЯ (ВШИТО В КОД — ВПИШИ СВОИ ДАННЫЕ СЮДА)
+# ==============================================================================
+APP_VERSION = "v1.2"
+DISCORD_CLIENT_ID = "1576674756369850509"   # <--- ВПИШИ СВОЙ DISCORD APPLICATION CLIENT ID В КАВЫЧКИ
+GITHUB_URL = ""          # <--- Опционально: ссылка на GitHub (например "https://github.com/user/PrismPlayer")
+# ==============================================================================
+
 ctk.set_appearance_mode("dark")
-pygame.mixer.init()
+try:
+    pygame.mixer.init()
+except Exception:
+    pass
 
 if getattr(sys, "frozen", False):
     BASE_DATA = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "PrismPlayer", "data")
@@ -57,6 +70,7 @@ OFFSETS_FILE = os.path.join(BASE_DATA, "offsets.json")
 META_FILE = os.path.join(BASE_DATA, "meta.json")
 FAVORITES_FILE = os.path.join(BASE_DATA, "favorites.json")
 STATS_FILE = os.path.join(BASE_DATA, "stats.json")
+CRASH_LOG_FILE = os.path.join(BASE_DATA, "crash.log")
 
 NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 BILINEAR = getattr(Image, "Resampling", Image).BILINEAR
@@ -70,6 +84,18 @@ ACCENT_PRESETS = {
     "Розовый": ((255, 105, 180), "#ff6eb4", "#ff9ccc", "#b8427c"),
     "Золотой": ((255, 195, 75), "#ffc24b", "#ffd782", "#b88424"),
 }
+
+
+def log_error(context, exc=None):
+    try:
+        with open(CRASH_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {context}\n")
+            if exc is not None:
+                traceback.print_exception(type(exc), exc, exc.__traceback__, file=f)
+            else:
+                f.write(traceback.format_exc() + "\n")
+    except Exception:
+        pass
 
 
 def safe_name(name):
@@ -91,8 +117,10 @@ def split_artist_title(raw_title):
 def extract_accent_from_image(pil_img):
     try:
         small = pil_img.convert("RGB").resize((12, 12), BILINEAR)
+        pixels = small.get_flattened_data() if hasattr(small, "get_flattened_data") else small.getdata()
         best_score, best_hsv = -1.0, (0.72, 0.55, 0.95)
-        for r, g, b in small.getdata():
+        for px in pixels:
+            r, g, b = px[0], px[1], px[2]
             h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
             score = s * 1.4 + (0.4 if 0.25 < v < 0.9 else 0.0)
             if score > best_score:
@@ -137,13 +165,11 @@ def make_vinyl_base(pil_img, diameter, accent_rgb=(155, 130, 255)):
     d_disc = ImageDraw.Draw(disc)
     cx = diameter // 2
 
-    # Внешний чёрный виниловый диск с дорожками
     d_disc.ellipse((1, 1, diameter - 2, diameter - 2), fill=(16, 16, 22, 255), outline=(255, 255, 255, 55), width=2)
     for frac in (0.94, 0.88, 0.82):
         r = int((diameter / 2) * frac)
         d_disc.ellipse((cx - r, cx - r, cx + r, cx + r), outline=(255, 255, 255, 24), width=1)
 
-    # Центральная обложка (72% диаметра) или цветной пятак
     inner_d = max(40, int(diameter * 0.72))
     offset = (diameter - inner_d) // 2
     if pil_img is not None:
@@ -158,14 +184,11 @@ def make_vinyl_base(pil_img, diameter, accent_rgb=(155, 130, 255)):
         lbl_r = int(diameter * 0.24)
         d_disc.ellipse((cx - lbl_r, cx - lbl_r, cx + lbl_r, cx + lbl_r), fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], 235))
 
-    # Центральное отверстие и ободок
     hole = max(10, diameter // 11)
     d_disc.ellipse((cx - hole - 4, cx - hole - 4, cx + hole + 4, cx + hole + 4), outline=(255, 255, 255, 110), width=2)
     mask = Image.new("L", (diameter, diameter), 255)
-    d_m = ImageDraw.Draw(mask)
-    d_m.ellipse((cx - hole, cx - hole, cx + hole, cx + hole), fill=0)
+    ImageDraw.Draw(mask).ellipse((cx - hole, cx - hole, cx + hole, cx + hole), fill=0)
     alpha = disc.split()[3]
-    from PIL import ImageChops
     disc.putalpha(ImageChops.darker(alpha, mask))
     return disc
 
@@ -249,42 +272,48 @@ class GlobalMediaKeys:
         self._thread = None
 
     def _run(self):
-        user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
-        LRESULT = ctypes.c_ssize_t
-        HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
-        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
-        user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
-        user32.SetWindowsHookExW.restype = wintypes.HHOOK
-        user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
-        user32.CallNextHookEx.restype = LRESULT
-        user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
-        user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+        try:
+            user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+            LRESULT = ctypes.c_ssize_t
+            HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+            kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+            user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+            user32.SetWindowsHookExW.restype = wintypes.HHOOK
+            user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+            user32.CallNextHookEx.restype = LRESULT
+            user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+            user32.UnhookWindowsHookEx.restype = wintypes.BOOL
 
-        self._thread_id = kernel32.GetCurrentThreadId()
+            self._thread_id = kernel32.GetCurrentThreadId()
 
-        def handler(nCode, wParam, lParam):
-            if nCode >= 0 and self.enabled and wParam in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN):
-                vk = ctypes.cast(lParam, ctypes.POINTER(self.KBDLLHOOKSTRUCT)).contents.vkCode
-                if vk == self.VK_MEDIA_PLAY_PAUSE:
-                    self.on_play_pause()
-                elif vk == self.VK_MEDIA_NEXT_TRACK:
-                    self.on_next()
-                elif vk == self.VK_MEDIA_PREV_TRACK:
-                    self.on_prev()
-                elif vk == self.VK_MEDIA_STOP and self.on_stop:
-                    self.on_stop()
-            return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
+            def handler(nCode, wParam, lParam):
+                try:
+                    if nCode >= 0 and self.enabled and wParam in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN):
+                        vk = ctypes.cast(lParam, ctypes.POINTER(self.KBDLLHOOKSTRUCT)).contents.vkCode
+                        if vk == self.VK_MEDIA_PLAY_PAUSE:
+                            self.on_play_pause()
+                        elif vk == self.VK_MEDIA_NEXT_TRACK:
+                            self.on_next()
+                        elif vk == self.VK_MEDIA_PREV_TRACK:
+                            self.on_prev()
+                        elif vk == self.VK_MEDIA_STOP and self.on_stop:
+                            self.on_stop()
+                except Exception:
+                    pass
+                return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
 
-        self._proc = HOOKPROC(handler)
-        self._hook = user32.SetWindowsHookExW(self.WH_KEYBOARD_LL, self._proc, None, 0)
-        if not self._hook:
-            return
-        msg = wintypes.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
-        user32.UnhookWindowsHookEx(self._hook)
-        self._hook = None
+            self._proc = HOOKPROC(handler)
+            self._hook = user32.SetWindowsHookExW(self.WH_KEYBOARD_LL, self._proc, None, 0)
+            if not self._hook:
+                return
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            user32.UnhookWindowsHookEx(self._hook)
+            self._hook = None
+        except Exception as e:
+            log_error("GlobalMediaKeys", e)
 
 
 class GlassButton:
@@ -459,6 +488,50 @@ class GlassSlider:
         self._redraw(force=True)
 
 
+class LyricsOverlayWindow(ctk.CTkToplevel):
+    """Плавающие субтитры поверх игр и рабочего стола (OSD / Overlay)."""
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.attributes("-alpha", 0.88)
+        self.configure(fg_color="#0e0e16")
+        w, h = 680, 76
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"{w}x{h}+{(sw - w) // 2}+{sh - h - 72}")
+        self._dx = self._dy = 0
+
+        self.box = ctk.CTkFrame(self, fg_color="#13131f", corner_radius=18, border_width=1, border_color="#49496b")
+        self.box.pack(fill="both", expand=True, padx=2, pady=2)
+
+        self.lbl_line = ctk.CTkLabel(
+            self.box, text="🎵 ...", font=("Segoe UI", 16, "bold"),
+            text_color="#ffffff", wraplength=610, justify="center",
+        )
+        self.lbl_line.pack(side="left", fill="both", expand=True, padx=(16, 4), pady=8)
+
+        self.btn_close = ctk.CTkButton(
+            self.box, text="✕", width=26, height=26, corner_radius=8,
+            fg_color="#232336", hover_color="#44304a", command=self.app.toggle_osd_lyrics,
+        )
+        self.btn_close.pack(side="right", padx=(0, 10))
+
+        for wd in (self.box, self.lbl_line):
+            wd.bind("<ButtonPress-1>", self._start_drag)
+            wd.bind("<B1-Motion>", self._on_drag)
+
+    def _start_drag(self, e):
+        self._dx, self._dy = e.x_root - self.winfo_x(), e.y_root - self.winfo_y()
+
+    def _on_drag(self, e):
+        self.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+
+    def set_text(self, text, accent_hex="#49496b"):
+        self.lbl_line.configure(text=text or "🎵 ...")
+        self.box.configure(border_color=accent_hex)
+
+
 class MiniPlayerWindow(ctk.CTkToplevel):
     def __init__(self, app):
         super().__init__(app)
@@ -466,7 +539,7 @@ class MiniPlayerWindow(ctk.CTkToplevel):
         self.overrideredirect(True)
         self.attributes("-topmost", True)
         self.configure(fg_color="#12121b")
-        w, h = 390, 114
+        w, h = 410, 114
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         self.geometry(f"{w}x{h}+{sw - w - 24}+{sh - h - 64}")
         self._drag_x = self._drag_y = 0
@@ -479,20 +552,24 @@ class MiniPlayerWindow(ctk.CTkToplevel):
 
         self.lbl_cover = ctk.CTkLabel(box, text="🎵", width=76, height=76, fg_color="#202030", corner_radius=12, font=("Segoe UI", 24))
         self.lbl_cover.place(x=14, y=17)
-        self.lbl_title = ctk.CTkLabel(box, text="Трек не выбран", anchor="w", font=("Segoe UI", 13, "bold"), width=230)
+        self.lbl_title = ctk.CTkLabel(box, text="Трек не выбран", anchor="w", font=("Segoe UI", 13, "bold"), width=220)
         self.lbl_title.place(x=102, y=14)
-        self.lbl_artist = ctk.CTkLabel(box, text="Prism Player", anchor="w", text_color="#a2a2be", font=("Segoe UI", 11), width=230)
+        self.lbl_artist = ctk.CTkLabel(box, text="Prism Player", anchor="w", text_color="#a2a2be", font=("Segoe UI", 11), width=220)
         self.lbl_artist.place(x=102, y=38)
+
+        self.btn_incog = ctk.CTkButton(box, text="👁", width=28, height=24, fg_color="#262638", hover_color="#383852", command=self.app.toggle_discord_incognito)
+        self.btn_incog.place(x=334, y=10)
         self.btn_expand = ctk.CTkButton(box, text="⤢", width=28, height=24, fg_color="#262638", hover_color="#383852", command=self.app.exit_mini_mode)
-        self.btn_expand.place(x=348, y=10)
+        self.btn_expand.place(x=368, y=10)
+
         self.lbl_time = ctk.CTkLabel(box, text="00:00", font=("Segoe UI", 10, "bold"), text_color="#b0b0cc")
         self.lbl_time.place(x=102, y=72)
         self.btn_prev = ctk.CTkButton(box, text="⏮", width=40, height=30, fg_color="#232334", hover_color="#353550", command=self.app.prev_track)
-        self.btn_prev.place(x=196, y=68)
+        self.btn_prev.place(x=216, y=68)
         self.btn_play = ctk.CTkButton(box, text="▶", width=56, height=30, fg_color="#5a4796", hover_color="#7058b8", font=("Segoe UI", 13, "bold"), command=self.app.toggle_play)
-        self.btn_play.place(x=242, y=68)
+        self.btn_play.place(x=262, y=68)
         self.btn_next = ctk.CTkButton(box, text="⏭", width=40, height=30, fg_color="#232334", hover_color="#353550", command=self.app.next_track)
-        self.btn_next.place(x=304, y=68)
+        self.btn_next.place(x=324, y=68)
 
         for wd in (box, self.lbl_cover, self.lbl_title, self.lbl_artist, self.lbl_time):
             wd.bind("<ButtonPress-1>", self._start_drag)
@@ -504,14 +581,15 @@ class MiniPlayerWindow(ctk.CTkToplevel):
     def _on_drag(self, e):
         self.geometry(f"+{e.x_root - self._drag_x}+{e.y_root - self._drag_y}")
 
-    def sync(self, title, artist, time_str, is_playing, is_paused, pil_cover=None, accent_hex="#5a4796"):
-        state_key = (title, artist, time_str, is_playing, is_paused, accent_hex)
+    def sync(self, title, artist, time_str, is_playing, is_paused, pil_cover=None, accent_hex="#5a4796", incognito=False):
+        state_key = (title, artist, time_str, is_playing, is_paused, accent_hex, incognito)
         if state_key != self._last_state:
             self._last_state = state_key
-            self.lbl_title.configure(text=title if len(title) <= 28 else title[:26] + "…")
-            self.lbl_artist.configure(text=artist if len(artist) <= 32 else artist[:30] + "…")
+            self.lbl_title.configure(text=title if len(title) <= 26 else title[:24] + "…")
+            self.lbl_artist.configure(text=artist if len(artist) <= 30 else artist[:28] + "…")
             self.lbl_time.configure(text=time_str)
             self.btn_play.configure(text="⏸" if (is_playing and not is_paused) else "▶", fg_color=accent_hex)
+            self.btn_incog.configure(text="🙈" if incognito else "👁", fg_color=accent_hex if incognito else "#262638")
 
         cover_id = id(pil_cover) if pil_cover is not None else None
         if cover_id != self._last_cover_id:
@@ -528,9 +606,14 @@ class MiniPlayerWindow(ctk.CTkToplevel):
 class PlayerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("Prism Player • by Rypeh")
+        self.title(f"Prism Player {APP_VERSION} • by Rypeh")
         self.geometry("1280x720")
         self.configure(fg_color="#09090d")
+
+        self._json_lock = threading.Lock()
+        self.rpc_lock = threading.Lock()
+        self._ui_queue = queue.SimpleQueue()
+        self._pl_gen = 0
 
         self.settings = self.load_json(SETTINGS_FILE, {
             "bg_mode": "rgb", "rgb_quality": "Эконом", "accent_preset": "Фиолетовый",
@@ -538,10 +621,10 @@ class PlayerApp(ctk.CTk):
             "cover_blur": 42, "cover_brightness": 0.28, "default_offset": 1.5,
             "font_scale": "Средний", "auto_next": True, "repeat_mode": "off",
             "shuffle_mode": False, "volume": 0.8, "manual_visual_path": "",
-            "start_fullscreen": True, "fade_audio": True, "normalize_audio": True,
+            "start_fullscreen": False, "fade_audio": True, "normalize_audio": True,
             "tray_on_close": True, "tray_on_minimize": False,
-            "global_media_keys": True, "autostart": False,
-            "discord_rpc": False, "discord_client_id": "",
+            "osd_on_minimize": False, "global_media_keys": True, "autostart": False,
+            "discord_rpc": True,
         })
         if isinstance(self.settings.get("repeat_mode"), bool):
             self.settings["repeat_mode"] = "one" if self.settings["repeat_mode"] else "off"
@@ -551,10 +634,7 @@ class PlayerApp(ctk.CTk):
         self.favorites = set(self.load_json(FAVORITES_FILE, []))
         self.stats = self.load_json(STATS_FILE, {"total_seconds": 0, "tracks": {}})
 
-        self.is_fullscreen = bool(self.settings.get("start_fullscreen", True))
-        if self.is_fullscreen and "--minimized" not in sys.argv:
-            self.attributes("-fullscreen", True)
-
+        self.is_fullscreen = bool(self.settings.get("start_fullscreen", False))
         self.icon_path = self._find_icon_path()
         if self.icon_path:
             try:
@@ -574,8 +654,8 @@ class PlayerApp(ctk.CTk):
         self.vinyl_angle_idx = 0
         self.current_bg_pil = self.bg_photo = self.vis_glass_photo = self.glow_photo = self.lrc_pill_photo = self._rgb_job = None
         self._bg_photo_size = (0, 0)
+        self._rgb_busy = False
         self.rgb_phase = 0.0
-        self._rgb_buf = Image.new("RGB", (40, 22), (9, 9, 13))
 
         self.audio_env = []
         self.spec_bars = []
@@ -595,7 +675,10 @@ class PlayerApp(ctk.CTk):
         self.pl_mode = "all"
         self.playlist_visible = self.settings_visible = self.search_visible = self.only_favs_filter = False
         self.sleep_deadline = 0.0
-        self.mini_window = self.tray_icon = self.rpc_client = None
+        self.mini_window = self.tray_icon = self.rpc_client = self.osd_window = None
+        self.osd_enabled = False
+        self.discord_incognito = False
+        self._last_rpc_connect_try = 0.0
         self._is_quitting = False
         self._stat_accum = 0.0
         self._last_accent_tuple = ACCENT_PRESETS["Фиолетовый"]
@@ -606,6 +689,7 @@ class PlayerApp(ctk.CTk):
         self.bind("<FocusOut>", lambda e: self._on_focus(e, False))
         self.bind("<F11>", lambda e: self.toggle_fullscreen())
         self.bind("<Escape>", lambda e: self.exit_fullscreen())
+        self.bind("<Control-q>", lambda e: self.quit_app())
         self.bind("<space>", self._on_space_key)
         self.bind("<Left>", lambda e: self.seek_relative(-5.0))
         self.bind("<Right>", lambda e: self.seek_relative(5.0))
@@ -635,10 +719,12 @@ class PlayerApp(ctk.CTk):
         self.status_item = self.stage.create_text(0, 0, text="", anchor="nw", fill="#b6b6ca", font=("Segoe UI", 12, "bold"), tags=("hud",))
         self.lrc_pill_item = self.stage.create_image(0, 0, anchor="nw", tags=("hud",))
 
-        self.btn_vis = GlassButton(self.stage, 96, 30, "🖼 Обложка", self.load_visual, radius=11, font=("Segoe UI", 11, "bold"))
-        self.btn_mini = GlassButton(self.stage, 66, 30, "📌 Мини", self.enter_mini_mode, radius=11, font=("Segoe UI", 11, "bold"))
-        self.btn_cfg = GlassButton(self.stage, 34, 30, "⚙", self.toggle_settings_drawer, radius=11, font=("Segoe UI", 13))
-        self.btn_fs = GlassButton(self.stage, 58, 30, "⛶ F11", self.toggle_fullscreen, radius=11, font=("Segoe UI", 11))
+        self.btn_vis = GlassButton(self.stage, 86, 30, "🖼 Обл.", self.load_visual, radius=11, font=("Segoe UI", 11, "bold"))
+        self.btn_mini = GlassButton(self.stage, 58, 30, "📌 Мини", self.enter_mini_mode, radius=11, font=("Segoe UI", 11, "bold"))
+        self.btn_osd = GlassButton(self.stage, 32, 30, "💬", self.toggle_osd_lyrics, radius=11, font=("Segoe UI", 12))
+        self.btn_incognito = GlassButton(self.stage, 32, 30, "👁", self.toggle_discord_incognito, radius=11, font=("Segoe UI", 12))
+        self.btn_cfg = GlassButton(self.stage, 32, 30, "⚙", self.toggle_settings_drawer, radius=11, font=("Segoe UI", 13))
+        self.btn_fs = GlassButton(self.stage, 52, 30, "⛶ F11", self.toggle_fullscreen, radius=11, font=("Segoe UI", 11))
 
         self.time_cur_item = self.stage.create_text(0, 0, text="00:00", anchor="nw", fill="#b0b0c8", font=("Segoe UI", 11, "bold"), tags=("hud",))
         self.time_tot_item = self.stage.create_text(0, 0, text="00:00", anchor="ne", fill="#b0b0c8", font=("Segoe UI", 11, "bold"), tags=("hud",))
@@ -659,7 +745,10 @@ class PlayerApp(ctk.CTk):
         self.vol_slider = GlassSlider(self.stage, 0, 1, on_change=self.set_volume)
         vol = float(self.settings.get("volume", 0.8))
         self.vol_slider.set(vol)
-        pygame.mixer.music.set_volume(vol)
+        try:
+            pygame.mixer.music.set_volume(vol)
+        except Exception:
+            pass
 
         self.btn_lrc_search = GlassButton(self.stage, 32, 26, "🔍", self.prompt_lyrics_search, radius=9, font=("Segoe UI", 11))
         self.off_btns = [
@@ -692,10 +781,10 @@ class PlayerApp(ctk.CTk):
             self.clear_visual()
 
         self.media_keys = GlobalMediaKeys(
-            on_play_pause=lambda: self.after(0, self.toggle_play),
-            on_next=lambda: self.after(0, self.next_track),
-            on_prev=lambda: self.after(0, self.prev_track),
-            on_stop=lambda: self.after(0, self.stop_playback),
+            on_play_pause=lambda: self.ui_call(self.toggle_play),
+            on_next=lambda: self.ui_call(self.next_track),
+            on_prev=lambda: self.ui_call(self.prev_track),
+            on_stop=lambda: self.ui_call(self.stop_playback),
         )
         self.media_keys.enabled = bool(self.settings.get("global_media_keys", True))
         self.media_keys.start()
@@ -706,10 +795,40 @@ class PlayerApp(ctk.CTk):
 
         if "--minimized" in sys.argv and pystray is not None:
             self.after(250, self.hide_to_tray)
+        elif self.is_fullscreen:
+            self.after(280, self._apply_initial_fullscreen)
 
+        self._drain_ui_queue()
         self.update_lyrics_loop()
         self.smooth_animation_loop()
         self.rgb_background_loop()
+
+    def report_callback_exception(self, exc, val, tb):
+        log_error("Tkinter callback error", val)
+
+    def ui_call(self, fn):
+        self._ui_queue.put(fn)
+
+    def _drain_ui_queue(self):
+        if self._is_quitting:
+            return
+        for _ in range(20):
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception as e:
+                log_error("UI queue task", e)
+        self.after(35, self._drain_ui_queue)
+
+    def _apply_initial_fullscreen(self):
+        if not self._is_quitting and self.is_fullscreen and self.state() != "withdrawn":
+            try:
+                self.attributes("-fullscreen", True)
+            except Exception:
+                pass
 
     def _find_icon_path(self):
         for base in (getattr(sys, "_MEIPASS", ""), os.path.dirname(os.path.abspath(__file__)), "."):
@@ -717,6 +836,18 @@ class PlayerApp(ctk.CTk):
             if p and os.path.exists(p):
                 return p
         return ""
+
+    def _run_safe_dialog(self, fn):
+        was_fs = self.is_fullscreen
+        if was_fs:
+            self.attributes("-fullscreen", False)
+            self.update()
+        try:
+            return fn()
+        finally:
+            if was_fs and not self._is_quitting:
+                self.attributes("-fullscreen", True)
+                self.focus_force()
 
     def _on_space_key(self, event):
         if isinstance(event.widget, (tk.Entry, tk.Text)):
@@ -751,7 +882,7 @@ class PlayerApp(ctk.CTk):
             getattr(self, attr).place_forget()
             setattr(self, flag, False)
 
-    # ================= СИСТЕМНЫЙ ТРЕЙ, МИНИ-ПЛЕЕР И DISCORD =================
+    # ================= СИСТЕМНЫЙ ТРЕЙ, МИНИ-ПЛЕЕР, OSD И DISCORD =================
 
     def _build_tray_pil_icon(self):
         if self.icon_path:
@@ -769,15 +900,18 @@ class PlayerApp(ctk.CTk):
         if pystray is None or self.tray_icon is not None:
             return
         menu = pystray.Menu(
-            pystray.MenuItem("Открыть Prism Player", lambda _i, _m: self.after(0, self.show_from_tray), default=True),
+            pystray.MenuItem("Открыть Prism Player", lambda _i, _m: self.ui_call(self.show_from_tray), default=True),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("▶ / ⏸ Пауза / Играть", lambda _i, _m: self.after(0, self.toggle_play)),
-            pystray.MenuItem("⏭ Следующий трек", lambda _i, _m: self.after(0, self.next_track)),
-            pystray.MenuItem("⏮ Предыдущий трек", lambda _i, _m: self.after(0, self.prev_track)),
+            pystray.MenuItem("▶ / ⏸ Пауза / Играть", lambda _i, _m: self.ui_call(self.toggle_play)),
+            pystray.MenuItem("⏭ Следующий трек", lambda _i, _m: self.ui_call(self.next_track)),
+            pystray.MenuItem("⏮ Предыдущий трек", lambda _i, _m: self.ui_call(self.prev_track)),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("✕ Выход", lambda _i, _m: self.after(0, self.quit_app)),
+            pystray.MenuItem("💬 Субтитры поверх экрана", lambda _i, _m: self.ui_call(self.toggle_osd_lyrics)),
+            pystray.MenuItem("👁 Режим Инкогнито", lambda _i, _m: self.ui_call(self.toggle_discord_incognito)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("✕ Выход", lambda _i, _m: self.ui_call(self.quit_app)),
         )
-        self.tray_icon = pystray.Icon("PrismPlayer", self._build_tray_pil_icon(), "Prism Player", menu)
+        self.tray_icon = pystray.Icon("PrismPlayer", self._build_tray_pil_icon(), f"Prism Player {APP_VERSION}", menu)
         threading.Thread(target=self.tray_icon.run, daemon=True).start()
 
     def hide_to_tray(self):
@@ -787,6 +921,8 @@ class PlayerApp(ctk.CTk):
         if self.mini_window is not None:
             self.exit_mini_mode(restore_main=False)
         self.withdraw()
+        if self.settings.get("osd_on_minimize") and not self.osd_enabled:
+            self.toggle_osd_lyrics(silent=True)
 
     def show_from_tray(self):
         self.deiconify()
@@ -798,6 +934,8 @@ class PlayerApp(ctk.CTk):
 
     def on_window_unmap(self, event):
         if event.widget is self and not self._is_quitting and self.state() == "iconic":
+            if self.settings.get("osd_on_minimize") and not self.osd_enabled:
+                self.after(20, lambda: self.toggle_osd_lyrics(silent=True))
             if self.settings.get("tray_on_minimize", False) and pystray is not None:
                 self.after(20, self.hide_to_tray)
 
@@ -816,17 +954,49 @@ class PlayerApp(ctk.CTk):
             pass
         if getattr(self, "media_keys", None):
             self.media_keys.stop()
+        if self.osd_window is not None:
+            try:
+                self.osd_window.destroy()
+            except Exception:
+                pass
+        if self.mini_window is not None:
+            try:
+                self.mini_window.destroy()
+            except Exception:
+                pass
         if self.tray_icon is not None:
             try:
                 self.tray_icon.stop()
             except Exception:
                 pass
-        if self.rpc_client is not None:
-            try:
-                self.rpc_client.close()
-            except Exception:
-                pass
+        with self.rpc_lock:
+            if self.rpc_client is not None:
+                try:
+                    self.rpc_client.close()
+                except Exception:
+                    pass
+                self.rpc_client = None
         self.destroy()
+
+    def toggle_osd_lyrics(self, silent=False):
+        self.osd_enabled = not self.osd_enabled
+        self.btn_osd.set_active(self.osd_enabled)
+        if self.osd_enabled:
+            if self.osd_window is None:
+                self.osd_window = LyricsOverlayWindow(self)
+            cur = self.lyrics[self.current_line][1] if (self.lyrics and 0 <= self.current_line < len(self.lyrics)) else f"🎵 {self.current_song_display}"
+            self.osd_window.set_text(cur, self._last_accent_tuple[3])
+            if not silent:
+                self.show_toast("💬 Субтитры поверх экрана включены")
+        else:
+            if self.osd_window is not None:
+                try:
+                    self.osd_window.destroy()
+                except Exception:
+                    pass
+                self.osd_window = None
+            if not silent:
+                self.show_toast("💬 Субтитры поверх экрана выключены")
 
     def enter_mini_mode(self):
         if self.mini_window is not None:
@@ -850,66 +1020,144 @@ class PlayerApp(ctk.CTk):
             return
         cover = self.vis_pil_frames[0] if self.vis_pil_frames else None
         t_str = f"{fmt_time(self.get_current_pos())} / {fmt_time(self.track_duration) if self.track_duration > 0 else '--:--'}"
-        self.mini_window.sync(self.current_song_display, self.current_artist_display, t_str, self.is_playing, self.is_paused, cover, self._last_accent_tuple[3])
+        self.mini_window.sync(
+            self.current_song_display, self.current_artist_display, t_str,
+            self.is_playing, self.is_paused, cover, self._last_accent_tuple[3],
+            self.discord_incognito,
+        )
+
+    def toggle_discord_incognito(self):
+        self.discord_incognito = not self.discord_incognito
+        self.btn_incognito.set_active(self.discord_incognito)
+        self.btn_incognito.set_text("🙈" if self.discord_incognito else "👁")
+        if self.discord_incognito:
+            def _clear():
+                with self.rpc_lock:
+                    if self.rpc_client is not None:
+                        try:
+                            self.rpc_client.clear()
+                        except Exception:
+                            pass
+            threading.Thread(target=_clear, daemon=True).start()
+            self.show_toast("🙈 Инкогнито: статус Discord скрыт")
+        else:
+            self.update_discord_rpc()
+            self.show_toast("👁 Статус Discord снова виден")
+        self.sync_mini_player()
 
     def _init_discord_rpc(self):
         if Presence is None:
             return
-        cid = (self.settings.get("discord_client_id") or "").strip()
+        cid = DISCORD_CLIENT_ID.strip()
         if not cid.isdigit():
             return
+        now = time.time()
+        if now - self._last_rpc_connect_try < 8.0:
+            return
+        self._last_rpc_connect_try = now
 
         def worker():
-            try:
-                rpc = Presence(cid)
-                rpc.connect()
-                self.rpc_client = rpc
+            connected = False
+            with self.rpc_lock:
+                if self.rpc_client is not None:
+                    return
+                try:
+                    rpc = Presence(cid)
+                    rpc.connect()
+                    self.rpc_client = rpc
+                    connected = True
+                except Exception:
+                    self.rpc_client = None
+            if connected:
                 self.update_discord_rpc()
-            except Exception:
-                self.rpc_client = None
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def update_discord_rpc(self):
-        if not self.settings.get("discord_rpc") or self.rpc_client is None:
+    def update_discord_rpc(self, lyric_line=None):
+        if not self.settings.get("discord_rpc") or self.discord_incognito:
+            return
+        if self.rpc_client is None:
+            self._init_discord_rpc()
             return
 
+        is_playing = self.is_playing
+        is_paused = self.is_paused
+        song = self.current_song_display
+        artist = self.current_artist_display
+        dur = self.track_duration
+        pos = self.get_current_pos()
+        preset = self.settings.get("accent_preset", "Фиолетовый")
+        idx_info = f"Трек {self.current_track_idx + 1}/{len(self.playlist)}" if (self.current_track_idx >= 0 and self.playlist) else "Prism Player"
+        meta = self.track_meta.get(self.current_title, {}) if self.current_title else {}
+        thumb_url = meta.get("thumb_url", "")
+        source_url = meta.get("source_url", "")
+
         def worker():
-            try:
-                if not self.is_playing:
-                    self.rpc_client.update(details="Prism Player", state="Ожидание трека")
-                elif self.is_paused:
-                    self.rpc_client.update(details=self.current_song_display[:120], state=f"⏸ {self.current_artist_display[:100]}")
-                else:
-                    kw = {"details": self.current_song_display[:120], "state": self.current_artist_display[:120]}
-                    if self.track_duration > 0:
-                        kw["end"] = int(time.time()) + max(1, int(self.track_duration - self.get_current_pos()))
-                    self.rpc_client.update(**kw)
-            except Exception:
-                pass
+            with self.rpc_lock:
+                if self.rpc_client is None:
+                    return
+                try:
+                    kw = {"large_text": f"{idx_info} • Тема: {preset}"}
+                    if thumb_url.startswith("http"):
+                        kw["large_image"] = thumb_url
+
+                    btns = []
+                    if source_url.startswith("https://"):
+                        btns.append({"label": "Слушать трек", "url": source_url})
+                    if GITHUB_URL.startswith("https://"):
+                        btns.append({"label": "Prism Player", "url": GITHUB_URL})
+                    if btns:
+                        kw["buttons"] = btns[:2]
+
+                    if not is_playing:
+                        kw["details"] = f"Prism Player {APP_VERSION}"
+                        kw["state"] = f"Ожидание • {len(self.playlist)} треков"
+                    elif is_paused:
+                        kw["details"] = song[:120]
+                        kw["state"] = f"⏸ На паузе • {artist[:90]}"
+                    else:
+                        kw["state"] = f"🎤 {lyric_line[:115]}" if lyric_line else artist[:120]
+                        kw["details"] = song[:120]
+                        if dur > 0:
+                            now_t = int(time.time())
+                            kw["start"] = now_t - int(pos)
+                            kw["end"] = now_t + max(1, int(dur - pos))
+
+                    try:
+                        self.rpc_client.update(**kw)
+                    except Exception:
+                        kw.pop("buttons", None)
+                        kw.pop("large_image", None)
+                        self.rpc_client.update(**kw)
+                except Exception:
+                    self.rpc_client = None
 
         threading.Thread(target=worker, daemon=True).start()
 
     # ================= JSON И ПОИСК YOUTUBE =================
 
     def load_json(self, path, default):
-        try:
-            if os.path.exists(path):
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(default, dict) and isinstance(data, dict):
-                        return {**default, **data}
-                    return data
-        except Exception:
-            pass
-        return list(default) if isinstance(default, list) else dict(default)
+        with self._json_lock:
+            try:
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                        if isinstance(default, dict) and isinstance(data, dict):
+                            return {**default, **data}
+                        return data
+            except Exception:
+                pass
+            return list(default) if isinstance(default, list) else dict(default)
 
     def save_json(self, path, data):
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+        with self._json_lock:
+            try:
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, path)
+            except Exception:
+                pass
 
     def _build_search_ui(self):
         top = ctk.CTkFrame(self.search_drawer, fg_color="transparent")
@@ -963,7 +1211,7 @@ class PlayerApp(ctk.CTk):
                             })
             except Exception:
                 pass
-            self.after(0, lambda: self._render_yt_results(results))
+            self.ui_call(lambda: self._render_yt_results(results))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -996,7 +1244,7 @@ class PlayerApp(ctk.CTk):
         self.show_toast("⏳ Начинаю скачивание трека...")
         threading.Thread(target=self.download_worker, args=(url,), daemon=True).start()
 
-    # ================= ПЛЕЙЛИСТ, ВКЛАДКА ОЧЕРЕДИ, РЕДАКТОР И SLOWED+REVERB =================
+    # ================= ПЛЕЙЛИСТ, УМНАЯ ОЧЕРЕДЬ, РЕДАКТОР И ЭФФЕКТЫ =================
 
     def _build_playlist_ui(self):
         d_top = ctk.CTkFrame(self.drawer, fg_color="transparent")
@@ -1023,7 +1271,7 @@ class PlayerApp(ctk.CTk):
         self.pl_filter_row = ctk.CTkFrame(self.drawer, fg_color="transparent")
         self.pl_filter_row.pack(fill="x", padx=14, pady=(0, 8))
         self.pl_search_var = tk.StringVar()
-        self.pl_search_var.trace_add("write", lambda *_: self.refresh_playlist() if self.pl_mode == "all" else None)
+        self.pl_search_var.trace_add("write", lambda *_: self.refresh_playlist() if (self.playlist_visible and self.pl_mode == "all") else None)
         ctk.CTkEntry(self.pl_filter_row, placeholder_text="🔍 Поиск по трекам...", textvariable=self.pl_search_var, height=32, fg_color="#0b0b12", border_color="#35354c").pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.btn_fav_filter = ctk.CTkButton(self.pl_filter_row, text="❤️", width=38, height=32, fg_color="#222232", hover_color="#3a2944", command=self.toggle_fav_filter)
         self.btn_fav_filter.pack(side="right")
@@ -1048,7 +1296,15 @@ class PlayerApp(ctk.CTk):
         if self.playlist_visible and self.pl_mode == "queue":
             self.refresh_playlist()
         name = os.path.splitext(os.path.basename(path))[0]
-        self.show_toast(f"📋 В очереди ({len(self.play_queue)}): {name[:26]}")
+        self.show_toast(f"📋 В конец очереди ({len(self.play_queue)}): {name[:24]}")
+
+    def queue_track_next(self, path):
+        self.play_queue.insert(0, path)
+        self._update_queue_tab_label()
+        if self.playlist_visible and self.pl_mode == "queue":
+            self.refresh_playlist()
+        name = os.path.splitext(os.path.basename(path))[0]
+        self.show_toast(f"⏭ Играет следующим: {name[:24]}")
 
     def move_queue_item(self, idx, delta):
         nxt = idx + delta
@@ -1083,8 +1339,9 @@ class PlayerApp(ctk.CTk):
 
         win = ctk.CTkToplevel(self)
         win.title("Редактирование трека")
-        win.geometry("400x260")
+        win.geometry("430x270")
         win.configure(fg_color="#14141e")
+        win.transient(self)
         win.attributes("-topmost", True)
 
         ctk.CTkLabel(win, text="Название трека:", font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=18, pady=(14, 2))
@@ -1100,44 +1357,51 @@ class PlayerApp(ctk.CTk):
         def save_edit():
             s, a = e_song.get().strip(), e_art.get().strip()
             if s:
-                self.track_meta[stem] = {"title": s, "artist": a or "Неизвестный исполнитель"}
+                entry = dict(self.track_meta.get(stem, {}))
+                entry["title"] = s
+                entry["artist"] = a or "Неизвестный исполнитель"
+                self.track_meta[stem] = entry
                 self.save_json(META_FILE, self.track_meta)
                 if full_path == self.current_path:
-                    self.current_song_display, self.current_artist_display = s, a or "Неизвестный исполнитель"
+                    self.current_song_display, self.current_artist_display = s, entry["artist"]
                     self.stage.itemconfig(self.title_item, text=s)
                     self.stage.itemconfig(self.artist_item, text=self.current_artist_display)
                     self.reposition_left_controls()
                     self.sync_mini_player()
+                    self.update_discord_rpc()
                 self.show_toast("✅ Метаданные обновлены")
             win.destroy()
 
         row = ctk.CTkFrame(win, fg_color="transparent")
         row.pack(fill="x", padx=18)
         ctk.CTkButton(row, text="💾 Сохранить", fg_color=self._last_accent_tuple[3], command=save_edit).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ctk.CTkButton(row, text="🌀 Slowed+Reverb", fg_color="#2a2442", hover_color="#3e3561", command=lambda: (win.destroy(), self.make_slowed_reverb(full_path))).pack(side="right")
+        ctk.CTkButton(row, text="🌀 Slowed", width=88, fg_color="#2a2442", hover_color="#3e3561", command=lambda: (win.destroy(), self.make_audio_fx(full_path, "slowed"))).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(row, text="⚡ Nightcore", width=96, fg_color="#3b2442", hover_color="#593563", command=lambda: (win.destroy(), self.make_audio_fx(full_path, "nightcore"))).pack(side="right")
 
-    def make_slowed_reverb(self, full_path):
+    def make_audio_fx(self, full_path, fx_type="slowed"):
         stem = os.path.splitext(os.path.basename(full_path))[0]
-        out_path = os.path.join(TRACKS_DIR, f"{stem} (Slowed + Reverb).mp3")
+        suffix = " (Slowed + Reverb)" if fx_type == "slowed" else " (Nightcore)"
+        af_filter = "asetrate=44100*0.84,aresample=44100,aecho=0.8:0.88:60:0.4" if fx_type == "slowed" else "asetrate=44100*1.22,aresample=44100"
+        out_path = os.path.join(TRACKS_DIR, f"{stem}{suffix}.mp3")
         if os.path.exists(out_path):
-            self.show_toast("🌀 Версия Slowed + Reverb уже есть!")
+            self.show_toast(f"Версия {suffix.strip()} уже есть!")
             return
-        self.show_toast("🌀 Делаю Slowed + Reverb версию...")
+        self.show_toast(f"⏳ Создаю {suffix.strip()}...")
 
         def worker():
             ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
             try:
                 subprocess.run(
-                    [ffmpeg_exe, "-y", "-i", full_path, "-vn", "-af", "asetrate=44100*0.84,aresample=44100,aecho=0.8:0.88:60:0.4", "-ab", "192k", out_path],
+                    [ffmpeg_exe, "-y", "-i", full_path, "-vn", "-af", af_filter, "-ab", "192k", out_path],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WIN, timeout=90,
                 )
                 cov_src = os.path.join(COVERS_DIR, f"{safe_name(stem)}.jpg")
-                cov_dst = os.path.join(COVERS_DIR, f"{safe_name(stem + ' (Slowed + Reverb)')}.jpg")
+                cov_dst = os.path.join(COVERS_DIR, f"{safe_name(stem + suffix)}.jpg")
                 if os.path.exists(cov_src) and not os.path.exists(cov_dst):
                     shutil.copyfile(cov_src, cov_dst)
-                self.after(0, lambda: (self.refresh_playlist(), self.show_toast("✅ Slowed + Reverb готов!")))
+                self.ui_call(lambda: (self.refresh_playlist(), self.show_toast(f"✅ {suffix.strip()} готов!")))
             except Exception:
-                self.after(0, lambda: self.show_toast("❌ Ошибка создания Slowed + Reverb"))
+                self.ui_call(lambda: self.show_toast("❌ Ошибка обработки аудио"))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1159,7 +1423,7 @@ class PlayerApp(ctk.CTk):
     def build_settings_ui(self):
         s_top = ctk.CTkFrame(self.settings_drawer, fg_color="transparent")
         s_top.pack(fill="x", padx=20, pady=(16, 10))
-        ctk.CTkLabel(s_top, text="⚙ Настройки Prism Player", font=("Segoe UI", 18, "bold")).pack(side="left")
+        ctk.CTkLabel(s_top, text=f"⚙ Настройки Prism Player {APP_VERSION}", font=("Segoe UI", 18, "bold")).pack(side="left")
         ctk.CTkButton(s_top, text="✕", width=32, height=28, fg_color="#242436", corner_radius=10, command=self.toggle_settings_drawer).pack(side="right")
 
         body = ctk.CTkFrame(self.settings_drawer, fg_color="transparent")
@@ -1250,7 +1514,7 @@ class PlayerApp(ctk.CTk):
             _, _, r = self._setting_card(p_play, title, sub)
             sw = ctk.CTkSwitch(r, text="", width=46)
             sw.configure(command=lambda k=key, s=sw: self._toggle_bool(k, s))
-            if self.settings.get(key, True):
+            if self.settings.get(key, False):
                 sw.select()
             sw.pack()
             self.themeable_switches.append(sw)
@@ -1273,6 +1537,14 @@ class PlayerApp(ctk.CTk):
         self.sl_def_off.set(float(self.settings.get("default_offset", 1.5)))
         self.sl_def_off.pack()
         self.themeable_sliders.append(self.sl_def_off)
+
+        _, _, r = self._setting_card(p_txt, "Субтитры при сворачивании (OSD)", "Автоматически включать плавающие субтитры поверх игр")
+        sw_osd = ctk.CTkSwitch(r, text="", width=46)
+        sw_osd.configure(command=lambda s=sw_osd: self._toggle_bool("osd_on_minimize", s))
+        if self.settings.get("osd_on_minimize", False):
+            sw_osd.select()
+        sw_osd.pack()
+        self.themeable_switches.append(sw_osd)
 
         _, _, r = self._setting_card(p_txt, "Ручной поиск текста", "Если слова не нашлись из-за названия видео")
         b_lrc = ctk.CTkButton(r, text="🔍 Найти текст", width=130, command=self.prompt_lyrics_search)
@@ -1299,19 +1571,12 @@ class PlayerApp(ctk.CTk):
             sw.pack()
             self.themeable_switches.append(sw)
 
-        _, _, r = self._setting_card(p_sys, "Discord Rich Presence", "Показывать текущий трек в профиле Discord")
+        _, _, r = self._setting_card(p_sys, "Discord Rich Presence", "Показывать трек, обложку и караоке-строки в Discord")
         self.sw_rpc = ctk.CTkSwitch(r, text="", width=46, command=self.on_discord_toggle)
-        if self.settings.get("discord_rpc", False):
+        if self.settings.get("discord_rpc", True):
             self.sw_rpc.select()
         self.sw_rpc.pack()
         self.themeable_switches.append(self.sw_rpc)
-
-        _, _, r = self._setting_card(p_sys, "Discord Client ID", "ID приложения из Discord Developer Portal")
-        self.entry_rpc_id = ctk.CTkEntry(r, width=180, placeholder_text="Например: 1234567890...", fg_color="#0e0e16")
-        if self.settings.get("discord_client_id"):
-            self.entry_rpc_id.insert(0, self.settings.get("discord_client_id"))
-        self.entry_rpc_id.pack()
-        self.entry_rpc_id.bind("<FocusOut>", lambda _e: self._save_rpc_id())
 
         _, self.lbl_cache_info, r = self._setting_card(p_sys, "Файлы и кэш", "Подсчёт занятого места")
         b_box = ctk.CTkFrame(r, fg_color="transparent")
@@ -1398,12 +1663,6 @@ class PlayerApp(ctk.CTk):
             self.stage.itemconfig(self.vis_item, image="")
             self.stage.itemconfig(self.vis_placeholder, state="normal")
 
-    def _save_rpc_id(self):
-        self.settings["discord_client_id"] = self.entry_rpc_id.get().strip()
-        self.save_json(SETTINGS_FILE, self.settings)
-        if self.settings.get("discord_rpc"):
-            self._init_discord_rpc()
-
     def on_media_keys_toggle(self, sw):
         val = bool(sw.get())
         self.settings["global_media_keys"] = val
@@ -1413,15 +1672,18 @@ class PlayerApp(ctk.CTk):
     def on_discord_toggle(self):
         val = bool(self.sw_rpc.get())
         self.settings["discord_rpc"] = val
-        self.settings["discord_client_id"] = self.entry_rpc_id.get().strip()
         self.save_json(SETTINGS_FILE, self.settings)
         if val:
             self._init_discord_rpc()
-        elif self.rpc_client is not None:
-            try:
-                self.rpc_client.clear()
-            except Exception:
-                pass
+        else:
+            def _clr():
+                with self.rpc_lock:
+                    if self.rpc_client is not None:
+                        try:
+                            self.rpc_client.clear()
+                        except Exception:
+                            pass
+            threading.Thread(target=_clr, daemon=True).start()
 
     def on_sleep_timer_change(self, val):
         mins = {"15м": 15, "30м": 30, "60м": 60}.get(val, 0)
@@ -1468,7 +1730,11 @@ class PlayerApp(ctk.CTk):
         self.vol_slider.set_accent(hex_main, hex_light)
         for b in self.spec_bars:
             self.stage.itemconfig(b, fill=hex_main)
-        for btn in (self.btn_shuf, self.btn_rep, self.btn_vis, self.btn_cfg, self.btn_fs, self.btn_mini, self.btn_pl, self.btn_file, self.btn_yt, self.btn_link, self.btn_lrc_search, self.btn_like_main, *self.off_btns):
+        for btn in (
+            self.btn_shuf, self.btn_rep, self.btn_vis, self.btn_cfg, self.btn_fs,
+            self.btn_mini, self.btn_osd, self.btn_incognito, self.btn_pl, self.btn_file,
+            self.btn_yt, self.btn_link, self.btn_lrc_search, self.btn_like_main, *self.off_btns,
+        ):
             btn.set_accent(rgb)
 
         for sw in getattr(self, "themeable_switches", []):
@@ -1495,7 +1761,7 @@ class PlayerApp(ctk.CTk):
 
     def _rebuild_ambient_glow(self):
         if self._glass_size[0] > 0:
-            W, H, lx, lw, _ = self.get_layout_metrics()
+            _, H, lx, lw, _ = self.get_layout_metrics()
             top_y = max(20, int(H * 0.04))
             vis_y = top_y + 42
             glass_h = self._glass_size[1]
@@ -1507,6 +1773,7 @@ class PlayerApp(ctk.CTk):
         self.settings["accent_preset"] = val
         self.save_json(SETTINGS_FILE, self.settings)
         self.apply_accent_theme()
+        self.update_discord_rpc()
 
     def on_cover_blur_change(self, val):
         self.settings["cover_blur"] = int(val)
@@ -1538,13 +1805,13 @@ class PlayerApp(ctk.CTk):
         self.save_json(SETTINGS_FILE, self.settings)
         self.apply_background_mode()
         if self.settings["bg_mode"] == "rgb":
-            self.render_rgb_frame()
+            self.trigger_rgb_frame()
 
     def on_rgb_quality_change(self, val):
         self.settings["rgb_quality"] = val
         self.save_json(SETTINGS_FILE, self.settings)
         if self.settings.get("bg_mode") == "rgb":
-            self.render_rgb_frame()
+            self.trigger_rgb_frame()
             if self._rgb_job:
                 self.after_cancel(self._rgb_job)
                 self._rgb_job = None
@@ -1652,9 +1919,11 @@ class PlayerApp(ctk.CTk):
 
         top_y = max(20, int(H * 0.04))
         self.btn_vis.place(lx, top_y)
-        self.btn_mini.place(lx + 102, top_y)
-        self.btn_fs.place(lx + lw - 58, top_y)
-        self.btn_cfg.place(lx + lw - 96, top_y)
+        self.btn_mini.place(lx + 90, top_y)
+        self.btn_osd.place(lx + 152, top_y)
+        self.btn_fs.place(lx + lw - 52, top_y)
+        self.btn_cfg.place(lx + lw - 88, top_y)
+        self.btn_incognito.place(lx + lw - 124, top_y)
 
         self.stage.coords(self.status_item, rx, top_y + 5)
 
@@ -1700,7 +1969,7 @@ class PlayerApp(ctk.CTk):
         if self.settings.get("bg_mode") == "cover":
             self.apply_background_mode()
         elif self.settings.get("bg_mode") == "rgb":
-            self.render_rgb_frame()
+            self.trigger_rgb_frame()
 
     def _place_vis_item(self, lx, vis_y, lw, glass_h):
         if self.settings.get("cover_style") == "Винил":
@@ -1721,10 +1990,10 @@ class PlayerApp(ctk.CTk):
         was = self.playlist_visible
         self._close_all_drawers()
         if not was:
-            self.refresh_playlist()
-            self.drawer.place(relx=0.05, rely=0.10, relwidth=0.46, relheight=0.80)
-            self.drawer.lift()
             self.playlist_visible = True
+            self.drawer.place(relx=0.05, rely=0.10, relwidth=0.48, relheight=0.80)
+            self.drawer.lift()
+            self.refresh_playlist()
 
     def apply_background_mode(self):
         self._bg_photo_size = (0, 0)
@@ -1738,56 +2007,87 @@ class PlayerApp(ctk.CTk):
                 H = max(600, self.stage.winfo_height())
                 blur = int(self.settings.get("cover_blur", 42))
                 bright = float(self.settings.get("cover_brightness", 0.28))
-                bg = self.current_bg_pil.convert("RGB").resize((W, H), BILINEAR)
-                bg = ImageEnhance.Brightness(bg.filter(ImageFilter.GaussianBlur(radius=blur))).enhance(bright)
-                self.bg_photo = ImageTk.PhotoImage(bg)
-                self._bg_photo_size = (W, H)
-                self.stage.itemconfig(self.bg_item, image=self.bg_photo)
+                src = self.current_bg_pil.convert("RGB")
+
+                def worker():
+                    try:
+                        bg = src.resize((W, H), BILINEAR)
+                        bg = ImageEnhance.Brightness(bg.filter(ImageFilter.GaussianBlur(radius=blur))).enhance(bright)
+                        self.ui_call(lambda im=bg, sz=(W, H): self._apply_bg_pil(im, sz))
+                    except Exception:
+                        pass
+
+                threading.Thread(target=worker, daemon=True).start()
             else:
                 self.bg_photo = None
                 self.stage.itemconfig(self.bg_item, image="")
 
-    def render_rgb_frame(self):
-        w, h = 40, 22
-        img = self._rgb_buf
-        draw = ImageDraw.Draw(img)
-        draw.rectangle((0, 0, w, h), fill=(9, 9, 13))
-        blobs = [
-            (0.30, 0.32, 0.42, 0.00, 1.0, 0.8),
-            (0.74, 0.28, 0.38, 0.28, -0.8, 1.1),
-            (0.38, 0.76, 0.44, 0.55, 0.9, -0.7),
-            (0.76, 0.72, 0.40, 0.82, -1.1, -0.9),
-        ]
-        for cx, cy, rad, off, sx, sy in blobs:
-            bx = (cx + 0.18 * math.sin(self.rgb_phase * sx + off * 6.0)) * w
-            by = (cy + 0.18 * math.cos(self.rgb_phase * sy + off * 6.0)) * h
-            rx, ry = rad * w, rad * h
-            r, g, b = colorsys.hsv_to_rgb((self.rgb_phase * 0.08 + off) % 1.0, 0.80, 0.30)
-            draw.ellipse((bx - rx, by - ry, bx + rx, by + ry), fill=(int(r * 255), int(g * 255), int(b * 255)))
+    def _apply_bg_pil(self, pil_img, sz):
+        self._rgb_busy = False
+        if self._is_quitting:
+            return
+        cur_w = max(800, self.stage.winfo_width())
+        cur_h = max(600, self.stage.winfo_height())
+        if sz != (cur_w, cur_h):
+            return
+        self.bg_photo = ImageTk.PhotoImage(pil_img)
+        self._bg_photo_size = sz
+        self.stage.itemconfig(self.bg_item, image=self.bg_photo)
 
+    def trigger_rgb_frame(self):
+        if self._rgb_busy or self._is_quitting:
+            return
+        self._rgb_busy = True
         W = max(800, self.stage.winfo_width())
         H = max(600, self.stage.winfo_height())
-        out = img.filter(ImageFilter.GaussianBlur(radius=5)).resize((W, H), BILINEAR)
+        phase = self.rgb_phase
 
-        if self.bg_photo is not None and self._bg_photo_size == (W, H):
-            self.bg_photo.paste(out)
-        else:
-            self.bg_photo = ImageTk.PhotoImage(out)
-            self._bg_photo_size = (W, H)
-            self.stage.itemconfig(self.bg_item, image=self.bg_photo)
+        def worker():
+            try:
+                w, h = 40, 22
+                img = Image.new("RGB", (w, h), (9, 9, 13))
+                draw = ImageDraw.Draw(img)
+                blobs = [
+                    (0.30, 0.32, 0.42, 0.00, 1.0, 0.8),
+                    (0.74, 0.28, 0.38, 0.28, -0.8, 1.1),
+                    (0.38, 0.76, 0.44, 0.55, 0.9, -0.7),
+                    (0.76, 0.72, 0.40, 0.82, -1.1, -0.9),
+                ]
+                for cx, cy, rad, off, sx, sy in blobs:
+                    bx = (cx + 0.18 * math.sin(phase * sx + off * 6.0)) * w
+                    by = (cy + 0.18 * math.cos(phase * sy + off * 6.0)) * h
+                    rx, ry = rad * w, rad * h
+                    r, g, b = colorsys.hsv_to_rgb((phase * 0.08 + off) % 1.0, 0.80, 0.30)
+                    draw.ellipse((bx - rx, by - ry, bx + rx, by + ry), fill=(int(r * 255), int(g * 255), int(b * 255)))
+                out = img.filter(ImageFilter.GaussianBlur(radius=5)).resize((W, H), BILINEAR)
+                self.ui_call(lambda im=out, sz=(W, H): self._apply_bg_pil(im, sz))
+            except Exception:
+                self._rgb_busy = False
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def rgb_background_loop(self):
+        if self._is_quitting:
+            return
         q = self.settings.get("rgb_quality", "Эконом")
-        if self.settings.get("bg_mode", "rgb") == "rgb" and self.state() not in ("iconic", "withdrawn"):
+        can_draw = (
+            self.settings.get("bg_mode", "rgb") == "rgb"
+            and self.state() not in ("iconic", "withdrawn")
+            and not self.is_seeking
+            and not self.playlist_visible
+            and not self.settings_visible
+            and not self.search_visible
+        )
+        if can_draw:
             if q == "Статика":
                 if self.bg_photo is None:
-                    self.render_rgb_frame()
-                self._rgb_job = self.after(600, self.rgb_background_loop)
+                    self.trigger_rgb_frame()
+                self._rgb_job = self.after(900, self.rgb_background_loop)
                 return
             self.rgb_phase += 0.05 if q == "Плавный" else 0.08
-            self.render_rgb_frame()
+            self.trigger_rgb_frame()
 
-        delay = 110 if q == "Плавный" else (700 if not self.is_focused else 320)
+        delay = 280 if q == "Плавный" else (950 if not self.is_focused else 550)
         self._rgb_job = self.after(delay, self.rgb_background_loop)
 
     # ================= ПЛЕЙЛИСТ, ИЗБРАННОЕ И КНОПКИ =================
@@ -1800,7 +2100,10 @@ class PlayerApp(ctk.CTk):
     def set_volume(self, val):
         v = float(val)
         if not self.is_paused:
-            pygame.mixer.music.set_volume(v)
+            try:
+                pygame.mixer.music.set_volume(v)
+            except Exception:
+                pass
         self.settings["volume"] = round(v, 2)
         self.save_json(SETTINGS_FILE, self.settings)
 
@@ -1872,9 +2175,8 @@ class PlayerApp(ctk.CTk):
             )
 
     def refresh_playlist(self):
-        for w in self.pl_scroll.winfo_children():
-            w.destroy()
-        self.pl_row_widgets.clear()
+        self._pl_gen += 1
+        gen = self._pl_gen
         self.playlist = []
         if os.path.exists(TRACKS_DIR):
             all_files = [f for f in sorted(os.listdir(TRACKS_DIR)) if f.lower().endswith(AUDIO_EXTS)]
@@ -1886,11 +2188,17 @@ class PlayerApp(ctk.CTk):
             self.current_track_idx = self.playlist.index(self.current_path)
         self._update_queue_tab_label()
 
-        accent_dark = self._last_accent_tuple[3]
+        if not self.playlist_visible:
+            return
+
+        for w in self.pl_scroll.winfo_children():
+            w.destroy()
+        self.pl_row_widgets.clear()
+
         if self.pl_mode == "queue":
             self.lbl_pl_title.configure(text=f"📋 Очередь ({len(self.play_queue)})")
             if not self.play_queue:
-                ctk.CTkLabel(self.pl_scroll, text="Очередь пуста — нажми «+» рядом с треком в списке", text_color="#8e8ea8").pack(pady=30)
+                ctk.CTkLabel(self.pl_scroll, text="Очередь пуста — нажми «⏭+» или «+» рядом с треком", text_color="#8e8ea8").pack(pady=30)
                 return
             ctk.CTkButton(self.pl_scroll, text="🗑 Очистить очередь", height=30, fg_color="#3b202c", hover_color="#5c283d", command=self.clear_queue).pack(fill="x", padx=4, pady=(4, 8))
             for idx, qpath in enumerate(self.play_queue):
@@ -1904,7 +2212,7 @@ class PlayerApp(ctk.CTk):
             return
 
         query = (self.pl_search_var.get() if hasattr(self, "pl_search_var") else "").strip().lower()
-        shown = 0
+        items = []
         for idx, full_path in enumerate(self.playlist):
             fname = os.path.basename(full_path)
             is_fav = fname in self.favorites
@@ -1913,8 +2221,18 @@ class PlayerApp(ctk.CTk):
             title, _ = os.path.splitext(fname)
             if query and query not in title.lower():
                 continue
+            items.append((idx, full_path, fname, title, is_fav))
 
-            shown += 1
+        self.lbl_pl_title.configure(text=f"📂 Мои треки ({len(items)}/{len(self.playlist)})")
+        if items:
+            self._render_playlist_batch(items, 0, gen)
+
+    def _render_playlist_batch(self, items, start, gen):
+        if gen != self._pl_gen or not self.playlist_visible or self.pl_mode != "all" or self._is_quitting:
+            return
+        accent_dark = self._last_accent_tuple[3]
+        end = min(len(items), start + 12)
+        for idx, full_path, fname, title, is_fav in items[start:end]:
             is_cur = (full_path == self.current_path)
             row = ctk.CTkFrame(self.pl_scroll, fg_color="transparent")
             row.pack(fill="x", pady=3)
@@ -1925,16 +2243,16 @@ class PlayerApp(ctk.CTk):
                 command=lambda i=idx: self.play_from_playlist(i),
             )
             b_main.pack(side="left", fill="x", expand=True, padx=(0, 4))
-
-            ctk.CTkButton(row, text="+", width=28, fg_color="#1d1d2a", hover_color="#33334a", corner_radius=10, command=lambda p=full_path: self.queue_track(p)).pack(side="left", padx=(0, 4))
-            ctk.CTkButton(row, text="✏️", width=28, fg_color="#1d1d2a", hover_color="#33334a", corner_radius=10, command=lambda p=full_path: self.edit_track_modal(p)).pack(side="left", padx=(0, 4))
+            ctk.CTkButton(row, text="⏭+", width=34, fg_color="#1d1d2a", hover_color="#33334a", corner_radius=10, command=lambda p=full_path: self.queue_track_next(p)).pack(side="left", padx=(0, 3))
+            ctk.CTkButton(row, text="+", width=26, fg_color="#1d1d2a", hover_color="#33334a", corner_radius=10, command=lambda p=full_path: self.queue_track(p)).pack(side="left", padx=(0, 3))
+            ctk.CTkButton(row, text="✏️", width=28, fg_color="#1d1d2a", hover_color="#33334a", corner_radius=10, command=lambda p=full_path: self.edit_track_modal(p)).pack(side="left", padx=(0, 3))
             b_fav = ctk.CTkButton(row, text="❤️" if is_fav else "🤍", width=28, fg_color="#381f2d" if is_fav else "#1d1d2a", hover_color="#522a40", corner_radius=10, command=lambda fn=fname: self.toggle_favorite(fn))
-            b_fav.pack(side="left", padx=(0, 4))
+            b_fav.pack(side="left", padx=(0, 3))
             ctk.CTkButton(row, text="🗑", width=28, fg_color="#241922", hover_color="#5c2434", corner_radius=10, command=lambda p=full_path: self.delete_track(p)).pack(side="right")
-
             self.pl_row_widgets[fname] = {"main": b_main, "fav": b_fav, "path": full_path, "title": title}
 
-        self.lbl_pl_title.configure(text=f"📂 Мои треки ({shown}/{len(self.playlist)})")
+        if end < len(items):
+            self.after(12, lambda: self._render_playlist_batch(items, end, gen))
 
     def delete_track(self, path):
         if path == self.current_path:
@@ -1981,7 +2299,10 @@ class PlayerApp(ctk.CTk):
         self.play_from_playlist((self.current_track_idx - 1) % len(self.playlist))
 
     def stop_playback(self):
-        pygame.mixer.music.stop()
+        try:
+            pygame.mixer.music.stop()
+        except Exception:
+            pass
         self.is_playing = self.is_paused = False
         self.btn_play.set_text("▶")
         self.sync_mini_player()
@@ -2024,31 +2345,39 @@ class PlayerApp(ctk.CTk):
         self.animate_gif()
 
     def load_visual(self):
-        path = filedialog.askopenfilename(filetypes=[("Images", "*.gif *.png *.jpg *.jpeg")])
+        path = self._run_safe_dialog(lambda: filedialog.askopenfilename(filetypes=[("Images", "*.gif *.png *.jpg *.jpeg")]))
         if path:
             self.load_visual_from_path(path, save_setting=True)
 
     def load_visual_from_path(self, path, save_setting=True):
-        try:
-            img = Image.open(path)
-            self.gif_delay = max(25, min(150, int(img.info.get("duration", 45) or 45)))
-            frames = []
-            for frame in ImageSequence.Iterator(img):
-                f = frame.convert("RGBA")
-                if f.width > 460 or f.height > 460:
-                    f.thumbnail((460, 460), LANCZOS)
-                frames.append(f)
-        except Exception:
-            return
-        if not frames:
-            return
-        if self.gif_job:
-            self.after_cancel(self.gif_job)
-            self.gif_job = None
         if save_setting:
             self.settings["manual_visual_path"] = path
             self.save_json(SETTINGS_FILE, self.settings)
 
+        def worker():
+            try:
+                img = Image.open(path)
+                delay = max(35, min(150, int(img.info.get("duration", 45) or 45)))
+                raw_frames = []
+                for idx, frame in enumerate(ImageSequence.Iterator(img)):
+                    if idx >= 60:
+                        break
+                    f = frame.convert("RGBA")
+                    if f.width > 420 or f.height > 420:
+                        f.thumbnail((420, 420), LANCZOS)
+                    raw_frames.append(f)
+            except Exception:
+                return
+            if raw_frames:
+                self.ui_call(lambda: self._apply_loaded_visual(raw_frames, delay))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_loaded_visual(self, frames, delay):
+        if self.gif_job:
+            self.after_cancel(self.gif_job)
+            self.gif_job = None
+        self.gif_delay = delay
         self.vis_pil_frames = frames
         self.current_bg_pil = frames[0].convert("RGB")
         self.apply_background_mode()
@@ -2071,6 +2400,8 @@ class PlayerApp(ctk.CTk):
         if self.gif_job:
             self.after_cancel(self.gif_job)
             self.gif_job = None
+        if self._is_quitting:
+            return
         if self.state() in ("iconic", "withdrawn"):
             self.gif_job = self.after(250, self.animate_gif)
             return
@@ -2111,7 +2442,7 @@ class PlayerApp(ctk.CTk):
             txt = "⏳ Конверт..."
         if txt and txt != self._last_dl_text:
             self._last_dl_text = txt
-            self.after(0, lambda t=txt: self.btn_link.set_text(t))
+            self.ui_call(lambda t=txt: self.btn_link.set_text(t))
 
     def _ydl_download(self, url, extra_opts=None):
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -2164,11 +2495,20 @@ class PlayerApp(ctk.CTk):
                 if not item.get("track") and " - " in title:
                     song_name, artist_name = split_artist_title(title)
                 file_stem = os.path.splitext(os.path.basename(target_file))[0]
-                if artist_name:
-                    self.track_meta[file_stem] = {"title": song_name, "artist": artist_name}
-                    self.save_json(META_FILE, self.track_meta)
+                thumb_url = item.get("thumbnail") or ""
+                source_url = item.get("webpage_url") or url
 
-                thumb_url = item.get("thumbnail")
+                entry = dict(self.track_meta.get(file_stem, {}))
+                entry["title"] = song_name
+                if artist_name:
+                    entry["artist"] = artist_name
+                if thumb_url:
+                    entry["thumb_url"] = thumb_url
+                if source_url:
+                    entry["source_url"] = source_url
+                self.track_meta[file_stem] = entry
+                self.save_json(META_FILE, self.track_meta)
+
                 if thumb_url:
                     cover_path = os.path.join(COVERS_DIR, f"{safe_name(file_stem)}.jpg")
                     if not os.path.exists(cover_path):
@@ -2196,16 +2536,16 @@ class PlayerApp(ctk.CTk):
             except Exception as e:
                 err_msg = str(e)
 
-        self.after(0, self.refresh_playlist)
+        self.ui_call(self.refresh_playlist)
         if last_mp3 and os.path.exists(last_mp3):
-            self.after(0, lambda p=last_mp3, t=last_title: self.start_playback(p, t))
+            self.ui_call(lambda p=last_mp3, t=last_title: self.start_playback(p, t))
         else:
             short = "Поставь Deno для YouTube" if ("JavaScript" in err_msg or "format" in err_msg or not err_msg) else "Ошибка скачивания"
-            self.after(0, lambda s=short: self.show_toast(f"❌ {s}", 3200))
-        self.after(0, lambda: (self.btn_link.set_disabled(False), self.btn_link.set_text("🔗 Ссылка")))
+            self.ui_call(lambda s=short: self.show_toast(f"❌ {s}", 3200))
+        self.ui_call(lambda: (self.btn_link.set_disabled(False), self.btn_link.set_text("🔗 Ссылка")))
 
     def load_track(self):
-        path = filedialog.askopenfilename(filetypes=[("Audio", "*.mp3 *.wav *.ogg *.m4a *.flac *.opus")])
+        path = self._run_safe_dialog(lambda: filedialog.askopenfilename(filetypes=[("Audio", "*.mp3 *.wav *.ogg *.m4a *.flac *.opus")]))
         if path:
             self.start_playback(path, os.path.splitext(os.path.basename(path))[0])
 
@@ -2273,7 +2613,7 @@ class PlayerApp(ctk.CTk):
             except Exception:
                 env = []
 
-        self.after(0, lambda: self.apply_meta_duration_and_wave(dur, tag_title, tag_artist, extracted_cover, env, title, token))
+        self.ui_call(lambda: self.apply_meta_duration_and_wave(dur, tag_title, tag_artist, extracted_cover, env, title, token))
 
     def apply_meta_duration_and_wave(self, dur, tag_title, tag_artist, extracted_cover, env, raw_title, token):
         if token != self.track_started_at:
@@ -2342,6 +2682,9 @@ class PlayerApp(ctk.CTk):
         self.lyrics, self.current_line = [], -1
         self.draw_canvas_lyrics(["Ищу текст с таймингами..."])
 
+        if self.osd_window is not None:
+            self.osd_window.set_text(f"🎵 {song}", self._last_accent_tuple[3])
+
         self.try_load_track_cover(title)
         self.sync_mini_player()
         self.update_discord_rpc()
@@ -2351,7 +2694,10 @@ class PlayerApp(ctk.CTk):
     def get_current_pos(self):
         if not self.is_playing:
             return 0.0
-        ms = pygame.mixer.music.get_pos()
+        try:
+            ms = pygame.mixer.music.get_pos()
+        except Exception:
+            return self.seek_offset
         return self.seek_offset if ms < 0 else self.seek_offset + (ms / 1000.0)
 
     def seek_relative(self, delta):
@@ -2455,8 +2801,11 @@ class PlayerApp(ctk.CTk):
     # ================= СУБТИТРЫ С ЗАТУХАНИЕМ ГЛУБИНЫ И АНИМАЦИЯ =================
 
     def prompt_lyrics_search(self):
-        dialog = ctk.CTkInputDialog(text="Введи «Исполнитель - Название» для поиска текста:", title="Поиск текста песни")
-        query = dialog.get_input()
+        def _ask():
+            dialog = ctk.CTkInputDialog(text="Введи «Исполнитель - Название» для поиска текста:", title="Поиск текста песни")
+            return dialog.get_input()
+
+        query = self._run_safe_dialog(_ask)
         if query and query.strip():
             self.draw_canvas_lyrics(["Ищу текст..."])
             threading.Thread(target=self.fetch_lyrics, args=(query.strip(), True), daemon=True).start()
@@ -2465,7 +2814,7 @@ class PlayerApp(ctk.CTk):
         if self._anim_idle and self._anim_job:
             self.after_cancel(self._anim_job)
             self._anim_idle = False
-            self._anim_job = self.after(1, self.smooth_animation_loop)
+            self._anim_job = self.after(15, self.smooth_animation_loop)
 
     def on_mouse_wheel(self, event, delta=None):
         if not self.canvas_items:
@@ -2483,7 +2832,8 @@ class PlayerApp(ctk.CTk):
 
     def update_status_label(self):
         tag = "LIVE • " if self.lyrics_synced else "Сдвиг: "
-        self.stage.itemconfig(self.status_item, text=f"💬 {tag}{self.lyric_offset:+.1f}с")
+        cnt = f"  |  Трек {self.current_track_idx + 1}/{len(self.playlist)}" if (self.current_track_idx >= 0 and self.playlist) else ""
+        self.stage.itemconfig(self.status_item, text=f"💬 {tag}{self.lyric_offset:+.1f}с{cnt}")
 
     def shift_offset(self, delta):
         self.lyric_offset = round(self.lyric_offset + delta, 2)
@@ -2496,7 +2846,6 @@ class PlayerApp(ctk.CTk):
         return {"Мелкий": 18, "Средний": 22, "Крупный": 26}.get(self.settings.get("font_scale", "Средний"), 22)
 
     def draw_canvas_lyrics(self, lines_list):
-        self.update_idletasks()
         W, H, _, _, rx = self.get_layout_metrics()
         wrap_w = max(220, W - rx - 60)
         base_fs = self.get_base_font_size()
@@ -2559,8 +2908,8 @@ class PlayerApp(ctk.CTk):
                     parsed = self.parse_lrc(f.read())
                 if parsed:
                     self.lyrics, self.lyrics_synced = parsed, True
-                    self.after(0, lambda: self.draw_canvas_lyrics([t for _, t in parsed]))
-                    self.after(0, self.update_status_label)
+                    self.ui_call(lambda: self.draw_canvas_lyrics([t for _, t in parsed]))
+                    self.ui_call(self.update_status_label)
                     return
             except Exception:
                 pass
@@ -2576,22 +2925,24 @@ class PlayerApp(ctk.CTk):
                     except Exception:
                         pass
                     self.lyrics, self.lyrics_synced = parsed, True
-                    self.after(0, lambda: self.draw_canvas_lyrics([t for _, t in parsed]))
-                    self.after(0, self.update_status_label)
+                    self.ui_call(lambda: self.draw_canvas_lyrics([t for _, t in parsed]))
+                    self.ui_call(self.update_status_label)
                     return
                 plain = [ln.strip() for ln in lrc.splitlines() if ln.strip()]
                 if plain:
                     self.lyrics, self.lyrics_synced = [], False
-                    self.after(0, lambda: self.draw_canvas_lyrics(plain))
-                    self.after(0, self.update_status_label)
+                    self.ui_call(lambda: self.draw_canvas_lyrics(plain))
+                    self.ui_call(self.update_status_label)
                     return
             self.lyrics_synced = False
-            self.after(0, lambda: self.draw_canvas_lyrics(["Текст с таймингами не найден :(", "Нажми 🔍 вверху справа, чтобы найти вручную"]))
+            self.ui_call(lambda: self.draw_canvas_lyrics(["Текст с таймингами не найден :(", "Нажми 🔍 вверху справа, чтобы найти вручную"]))
         except Exception:
             self.lyrics_synced = False
-            self.after(0, lambda: self.draw_canvas_lyrics(["Ошибка сети при поиске текста"]))
+            self.ui_call(lambda: self.draw_canvas_lyrics(["Ошибка сети при поиске текста"]))
 
     def update_lyrics_loop(self):
+        if self._is_quitting:
+            return
         if self.sleep_deadline > 0:
             rem = self.sleep_deadline - time.time()
             if rem <= 0:
@@ -2657,6 +3008,11 @@ class PlayerApp(ctk.CTk):
                 if 0 <= idx < len(self.canvas_items):
                     changed = idx != self.current_line
                     self.current_line = idx
+                    if changed:
+                        cur_text = self.lyrics[idx][1]
+                        if self.osd_window is not None:
+                            self.osd_window.set_text(cur_text, self._last_accent_tuple[3])
+                        self.update_discord_rpc(lyric_line=cur_text)
                     H = max(600, self.stage.winfo_height())
                     target = self.line_y[idx] - max(200, H // 2 - 40)
                     if time.time() >= self.manual_scroll_until and (changed or abs(self.target_cam_y - target) > 8):
@@ -2699,9 +3055,11 @@ class PlayerApp(ctk.CTk):
         return active
 
     def smooth_animation_loop(self):
+        if self._is_quitting:
+            return
         if self.state() in ("iconic", "withdrawn"):
             self._anim_idle = True
-            self._anim_job = self.after(200, self.smooth_animation_loop)
+            self._anim_job = self.after(250, self.smooth_animation_loop)
             return
 
         vis_moving = self._update_visualizer_bars()
@@ -2713,7 +3071,7 @@ class PlayerApp(ctk.CTk):
             w = self.line_w[i]
             if abs(target_w - w) > 0.01:
                 weight_changed = True
-                w += (target_w - w) * 0.14
+                w += (target_w - w) * 0.16
                 self.line_w[i] = w
                 f_size = int(base_fs + 10 * w)
                 if f_size != self.line_fs[i]:
@@ -2729,7 +3087,7 @@ class PlayerApp(ctk.CTk):
         diff = self.target_cam_y - self.cam_y
         moving = abs(diff) > 0.15
         if moving:
-            move = diff * 0.12
+            move = diff * 0.14
             self.cam_y += move
             for item_id in self.canvas_items:
                 self.stage.move(item_id, 0, -move)
@@ -2764,12 +3122,16 @@ class PlayerApp(ctk.CTk):
 
         if moving or size_changed or weight_changed or vis_moving:
             self._anim_idle = False
-            self._anim_job = self.after(18 if (moving or size_changed or weight_changed) else 33, self.smooth_animation_loop)
+            self._anim_job = self.after(30 if (moving or size_changed or weight_changed) else 45, self.smooth_animation_loop)
         else:
             self._anim_idle = True
-            self._anim_job = self.after(95, self.smooth_animation_loop)
+            self._anim_job = self.after(110, self.smooth_animation_loop)
 
 
 if __name__ == "__main__":
-    app = PlayerApp()
-    app.mainloop()
+    try:
+        app = PlayerApp()
+        app.mainloop()
+    except Exception as e:
+        log_error("Fatal mainloop error", e)
+        raise

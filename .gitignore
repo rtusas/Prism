@@ -1,9 +1,7 @@
+﻿data/
 __pycache__/
 *.pyc
-build/
 dist/
+build/
 Output/
-venv/
-.venv/
-deno.exe
-data/tracks/
+*.spec

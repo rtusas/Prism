@@ -18,9 +18,10 @@
   "normalize_audio": true,
   "tray_on_close": true,
   "tray_on_minimize": true,
+  "osd_on_minimize": false,
   "global_media_keys": true,
   "autostart": false,
-  "discord_rpc": false,
+  "discord_rpc": true,
   "discord_client_id": "",
   "neon_enabled": true,
   "neon_speed": 0.12
